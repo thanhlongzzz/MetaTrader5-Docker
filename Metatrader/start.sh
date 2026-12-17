@@ -1,8 +1,8 @@
 #!/bin/sh
 
 # Configuration variables
-mt5file='/config/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe'
-WINEPREFIX='/config/.wine'
+WINEPREFIX="${WINEPREFIX:-/config/.wine}"
+mt5file="$WINEPREFIX/drive_c/Program Files/MetaTrader 5/terminal64.exe"
 WINEDEBUG='-all'
 wine_executable="wine"
 metatrader_version="5.0.36"
@@ -15,6 +15,58 @@ mt5setup_url="https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5
 # Export Wine environment variables
 export WINEPREFIX
 export WINEDEBUG
+
+# ============================================================
+# RUN AS THE WINE PREFIX OWNER (UID/GID AGNOSTIC)
+# ============================================================
+# Wine must never be run as root against a prefix owned by another user.
+# Detect the prefix owner and re-execute this script as that UID/GID.
+if [ ! -d "$WINEPREFIX" ]; then
+    echo "[USER] ERROR: Wine Prefix does not exist: $WINEPREFIX"
+    exit 1
+fi
+
+WINE_UID=$(stat -c '%u' "$WINEPREFIX" 2>/dev/null) || {
+    echo "[USER] ERROR: Cannot determine Wine Prefix owner."
+    exit 1
+}
+WINE_GID=$(stat -c '%g' "$WINEPREFIX" 2>/dev/null) || {
+    echo "[USER] ERROR: Cannot determine Wine Prefix group."
+    exit 1
+}
+CURRENT_UID=$(id -u)
+
+if [ "$CURRENT_UID" -eq 0 ] && [ "$WINE_UID" -ne 0 ]; then
+    OWNER_HOME=$(getent passwd "$WINE_UID" 2>/dev/null | cut -d: -f6)
+    [ -n "$OWNER_HOME" ] || OWNER_HOME="$(dirname "$WINEPREFIX")"
+    echo "[USER] Wine Prefix belongs to UID=$WINE_UID GID=$WINE_GID. Re-running as its owner..."
+
+    if command -v setpriv >/dev/null 2>&1; then
+        exec setpriv --reuid="$WINE_UID" --regid="$WINE_GID" --clear-groups \
+            env HOME="$OWNER_HOME" WINEPREFIX="$WINEPREFIX" WINEDEBUG="$WINEDEBUG" \
+            /bin/sh "$0" "$@"
+    elif command -v runuser >/dev/null 2>&1; then
+        OWNER_NAME=$(getent passwd "$WINE_UID" 2>/dev/null | cut -d: -f1)
+        if [ -n "$OWNER_NAME" ]; then
+            exec runuser -u "$OWNER_NAME" -- env HOME="$OWNER_HOME" \
+                WINEPREFIX="$WINEPREFIX" WINEDEBUG="$WINEDEBUG" /bin/sh "$0" "$@"
+        fi
+    fi
+
+    echo "[USER] ERROR: Cannot switch to Wine Prefix owner UID=$WINE_UID. Install util-linux (setpriv) or provide runuser and a passwd entry."
+    exit 1
+fi
+
+if [ "$CURRENT_UID" -ne "$WINE_UID" ]; then
+    echo "[USER] ERROR: Current UID=$CURRENT_UID does not own Wine Prefix (UID=$WINE_UID). Run as the prefix owner or start this script as root so it can switch users."
+    exit 1
+fi
+
+export HOME="${HOME:-$(getent passwd "$WINE_UID" 2>/dev/null | cut -d: -f6)}"
+[ -n "$HOME" ] || HOME="$(dirname "$WINEPREFIX")"
+export HOME
+
+echo "[USER] Running as UID=$(id -u) GID=$(id -g), Wine Prefix=$WINEPREFIX"
 
 # Function to display a graphical message
 show_message() {
@@ -50,9 +102,16 @@ install_vietnamese_fonts() {
 
     wine_fonts="$WINEPREFIX/drive_c/windows/Fonts"
 
-    # This container runs as the LinuxServer user (often UID 911).
-    # Do not run apt-get here: package installation requires root and can
-    # stall startup while waiting for repositories/network access.
+    # The script has already re-executed as the Wine Prefix owner.
+    prefix_uid=$(stat -c '%u' "$WINEPREFIX" 2>/dev/null || echo "")
+    if [ -z "$prefix_uid" ] || [ "$(id -u)" != "$prefix_uid" ]; then
+        show_message "[FONT] ERROR: Current user does not own $WINEPREFIX."
+        return 1
+    fi
+
+    # Do not assume a particular username or UID (for example abc/911).
+    # Font packages should be installed in the image at build time; do not
+    # run apt-get during startup, where repository access can stall the app.
     if ! mkdir -p "$wine_fonts"; then
         show_message "[FONT] WARNING: Cannot write to $wine_fonts; skipping font sync."
         return 0
@@ -60,7 +119,6 @@ install_vietnamese_fonts() {
 
     show_message "[FONT] Syncing fonts into Wine Prefix..."
 
-    copied=0
     for font_dir in \
         /usr/share/fonts/truetype/noto \
         /usr/share/fonts/truetype/liberation \
@@ -84,17 +142,46 @@ install_vietnamese_fonts() {
         show_message "[FONT] WARNING: fc-cache not installed. Install fontconfig in the Docker image."
     fi
 
-    # Intentionally do not call wineboot -u or wine reg here. wineboot can
-    # wait on an existing Wine process and block LinuxServer's startup flow.
-    show_message "[FONT] Font sync finished."
+    # Configure Wine font substitutions as the Linux user that owns
+    # WINEPREFIX. The Segoe UI and Microsoft Sans Serif mappings are required
+    # for Vietnamese text in this MT5/Wine environment.
+    show_message "[FONT] Configuring Wine font replacements..."
+    for font_name in \
+        Tahoma \
+        Arial \
+        "MS Shell Dlg" \
+        "MS Shell Dlg 2" \
+        "Segoe UI" \
+        "Microsoft Sans Serif" \
+        "MS Sans Serif"
+    do
+        if "$wine_executable" reg add "HKCU\Software\Wine\Fonts\Replacements" \
+            /v "$font_name" /t REG_SZ /d "Noto Sans" /f >/dev/null 2>&1; then
+            show_message "[FONT] $font_name -> Noto Sans"
+        else
+            show_message "[FONT] ERROR: Could not map $font_name. Check that this script runs as the Wine Prefix owner."
+            return 1
+        fi
+    done
+
+    # Verify the three mappings confirmed by the user to fix Vietnamese text.
+    for font_name in "Segoe UI" "Microsoft Sans Serif" "MS Sans Serif"; do
+        if ! "$wine_executable" reg query "HKCU\Software\Wine\Fonts\Replacements" /v "$font_name" >/dev/null 2>&1; then
+            show_message "[FONT] ERROR: Registry verification failed for $font_name."
+            return 1
+        fi
+    done
+
+    show_message "[FONT] Font sync and Wine font replacements finished."
 }
 
 # Check for necessary dependencies
 check_dependency "curl"
 check_dependency "$wine_executable"
 
-# Initialize Vietnamese fonts
-install_vietnamese_fonts
+# Initialize Vietnamese fonts. Stop rather than silently continue with a
+# Wine Prefix that cannot be updated due to incorrect Linux ownership.
+install_vietnamese_fonts || exit 1
 
 # Install Mono if not present
 if [ ! -e "$WINEPREFIX/drive_c/windows/mono" ]; then
