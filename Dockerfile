@@ -18,6 +18,10 @@ RUN apt-get update \
     python3-venv \
     wget \
     curl \
+    fontconfig \
+    fonts-noto-core \
+    fonts-liberation \
+    fonts-dejavu-core \
     gnupg2 \
     software-properties-common \
     ca-certificates \
